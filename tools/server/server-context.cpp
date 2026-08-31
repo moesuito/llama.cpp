@@ -1169,6 +1169,11 @@ private:
     // Necessary similarity of prompt for slot selection
     float slot_prompt_similarity = 0.0f;
 
+    // Recurrent states are serialized only through the prompt-cache path below.
+    // Arbitrary cache shifting remains disabled for hybrid models.
+    bool recurrent_prompt_cache_enabled = false;
+    int32_t recurrent_prompt_cache_cells = 0;
+
     std::string model_name; // name of the loaded model, to be used by API
     std::set<std::string> model_aliases; // additional names for the model
     std::set<std::string> model_tags;    // informational tags
@@ -1488,6 +1493,16 @@ private:
 
         n_ctx = llama_n_ctx(ctx_tgt);
 
+        recurrent_prompt_cache_cells = std::max(1, params_base.n_parallel);
+        // A zero cache budget is the canonical cold-performance configuration.
+        // Do not resize or invalidate scheduler graphs in that case: there is no
+        // serialized state to restore and the normal decode path must remain
+        // indistinguishable from the unmodified runtime.
+        recurrent_prompt_cache_enabled =
+            (llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt)) &&
+            params_base.n_parallel == 1 &&
+            params_base.cache_ram_mib > 0;
+
         add_bos_token = llama_vocab_get_add_bos(vocab);
 
         if (has_spec) {
@@ -1702,6 +1717,14 @@ private:
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
+        if (recurrent_prompt_cache_enabled && prompt_cache) {
+            SRV_INF("%s", "hybrid prompt-cache state handling enabled (parallel = 1)\n");
+        } else if ((llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt)) &&
+                   params_base.n_parallel != 1) {
+            SRV_WRN("hybrid prompt-cache state handling disabled: requires --parallel 1 (got %d)\n",
+                    params_base.n_parallel);
+        }
+
         if (params_base.n_ctx_checkpoints > 0) {
             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
@@ -1875,6 +1898,80 @@ private:
         return nullptr;
     }
 
+    bool recurrent_prompt_cache_begin() {
+        if (!recurrent_prompt_cache_enabled) {
+            return true;
+        }
+
+        if (!llama_context_recurrent_shrink(ctx_tgt, 1)) {
+            SRV_ERR("%s", "failed to prepare target recurrent state for prompt-cache transition\n");
+            return false;
+        }
+
+        if (ctx_dft && !llama_context_recurrent_shrink(ctx_dft, 1)) {
+            SRV_ERR("%s", "failed to prepare draft recurrent state for prompt-cache transition\n");
+            // Best-effort restoration of the target before returning to the caller.
+            llama_context_recurrent_expand(ctx_tgt, recurrent_prompt_cache_cells);
+            return false;
+        }
+
+        return true;
+    }
+
+    bool recurrent_prompt_cache_end() {
+        if (!recurrent_prompt_cache_enabled) {
+            return true;
+        }
+
+        bool ok = llama_context_recurrent_expand(ctx_tgt, recurrent_prompt_cache_cells);
+        if (ctx_dft) {
+            ok = llama_context_recurrent_expand(ctx_dft, recurrent_prompt_cache_cells) && ok;
+        }
+
+        if (!ok) {
+            SRV_ERR("%s", "failed to restore recurrent state after prompt-cache transition\n");
+        }
+
+        return ok;
+    }
+
+    bool prompt_cache_update_slot(server_slot & slot, const server_task & task) {
+        if (!recurrent_prompt_cache_begin()) {
+            return false;
+        }
+
+        const bool saved = slot.prompt_save(*prompt_cache);
+        const bool loaded = slot.prompt_load(*prompt_cache, task.tokens);
+        prompt_cache->update();
+
+        if (recurrent_prompt_cache_enabled) {
+            SRV_INF("hybrid prompt-cache transition: saved = %d, loaded = %d\n", saved, loaded);
+        }
+
+        if (!recurrent_prompt_cache_end()) {
+            return false;
+        }
+
+        if (!loaded) {
+            slot.prompt_clear();
+        }
+
+        return saved || loaded;
+    }
+
+    bool prompt_cache_save_idle_slot(server_slot & slot) {
+        if (!recurrent_prompt_cache_begin()) {
+            return false;
+        }
+
+        const bool saved = slot.prompt_save(*prompt_cache);
+        if (saved) {
+            prompt_cache->update();
+        }
+
+        return recurrent_prompt_cache_end() && saved;
+    }
+
     server_slot * get_available_slot(const server_task & task) {
         server_slot * ret = nullptr;
 
@@ -1965,6 +2062,13 @@ private:
         }
 
         if (ret) {
+            // Recurrent/hybrid prompt state must be saved/restored even when
+            // LRU selection did not otherwise require an update. This path is
+            // deliberately single-slot only; it never uses chunk shifting.
+            if (recurrent_prompt_cache_enabled && prompt_cache) {
+                update_cache = true;
+            }
+
             update_cache = update_cache && prompt_cache;
 
             // cache prompts only for completion tasks
@@ -1975,13 +2079,11 @@ private:
 
                 const int64_t t_start = ggml_time_us();
 
-                ret->prompt_save(*prompt_cache);
-
-                if (!ret->prompt_load(*prompt_cache, task.tokens)) {
+                if (!prompt_cache_update_slot(*ret, task)) {
+                    // Fail closed: a state transition that could not be fully
+                    // serialized/restored must not be reused by this request.
                     ret->prompt_clear();
                 }
-
-                prompt_cache->update();
 
                 SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
             }
@@ -2842,9 +2944,8 @@ private:
                             if (!slot.is_processing()) {
                                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                                if (slot.prompt_save(*prompt_cache)) {
+                                if (prompt_cache_save_idle_slot(slot)) {
                                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
-                                    prompt_cache->update();
                                 }
 
                                 if (params_base.kv_unified) {
@@ -3641,7 +3742,12 @@ private:
 
                                 const auto n_cache_reuse = slot.task->params.n_cache_reuse;
 
+                                // Hybrid contexts include Gated DeltaNet recurrent state. Its
+                                // exact prefix may be restored from the serialized prompt
+                                // cache, but arbitrary chunk relocation is not state-safe.
                                 const bool can_cache_reuse =
+                                    !llama_model_is_hybrid(model_tgt) &&
+                                    !llama_model_is_recurrent(model_tgt) &&
                                     llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
                                     !slot.prompt.tokens.has_mtmd;
 

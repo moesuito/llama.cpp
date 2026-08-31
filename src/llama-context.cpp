@@ -1492,6 +1492,46 @@ void llama_context::set_warmup(bool value) {
     //sched_need_reserve = true;
 }
 
+bool llama_context::resize_recurrent_memory(uint32_t new_n_seq_max, bool expand) {
+    if (!memory) {
+        return false;
+    }
+
+    auto * recr = dynamic_cast<llama_memory_recurrent *>(memory.get());
+    if (!recr) {
+        if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+            recr = hybrid->get_mem_recr();
+        } else if (auto * hybrid_iswa = dynamic_cast<llama_memory_hybrid_iswa *>(memory.get())) {
+            recr = hybrid_iswa->get_mem_recr();
+        }
+    }
+
+    // An attention-only context needs no special treatment during prompt-cache
+    // serialization. Treat it as a successful no-op so target and draft
+    // contexts can share the same guarded transition.
+    if (!recr) {
+        return true;
+    }
+
+    if (recr->size == new_n_seq_max) {
+        return true;
+    }
+
+    synchronize();
+
+    const bool ok = expand ? recr->expand(new_n_seq_max) : recr->shrink(new_n_seq_max);
+    if (ok) {
+        // Graph nodes retain tensor pointers. Force scheduler reservation and
+        // discard the previous graph result before the next decode.
+        sched_need_reserve = true;
+        if (gf_res_prev) {
+            gf_res_prev->reset();
+        }
+    }
+
+    return ok;
+}
+
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (!sampler && sampling.samplers.count(seq_id) == 0) {
         return true;
@@ -4310,6 +4350,48 @@ bool llama_memory_can_shift(llama_memory_t mem) {
     }
 
     return mem->get_can_shift();
+}
+
+bool llama_memory_recurrent_expand(llama_memory_t mem, uint32_t new_n_seq_max) {
+    if (!mem) {
+        return false;
+    }
+
+    auto * recr = dynamic_cast<llama_memory_recurrent *>(mem);
+    if (!recr) {
+        if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(mem)) {
+            recr = hybrid->get_mem_recr();
+        } else if (auto * hybrid_iswa = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+            recr = hybrid_iswa->get_mem_recr();
+        }
+    }
+
+    return recr ? recr->expand(new_n_seq_max) : true;
+}
+
+bool llama_memory_recurrent_shrink(llama_memory_t mem, uint32_t new_n_seq_max) {
+    if (!mem) {
+        return false;
+    }
+
+    auto * recr = dynamic_cast<llama_memory_recurrent *>(mem);
+    if (!recr) {
+        if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(mem)) {
+            recr = hybrid->get_mem_recr();
+        } else if (auto * hybrid_iswa = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+            recr = hybrid_iswa->get_mem_recr();
+        }
+    }
+
+    return recr ? recr->shrink(new_n_seq_max) : true;
+}
+
+bool llama_context_recurrent_expand(llama_context * ctx, uint32_t new_n_seq_max) {
+    return ctx && ctx->resize_recurrent_memory(new_n_seq_max, true);
+}
+
+bool llama_context_recurrent_shrink(llama_context * ctx, uint32_t new_n_seq_max) {
+    return ctx && ctx->resize_recurrent_memory(new_n_seq_max, false);
 }
 
 // llama state API

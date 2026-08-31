@@ -819,6 +819,17 @@ extern "C" {
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 
+    // Resize the recurrent-state cells used by a recurrent or hybrid memory.
+    // These APIs are intended for serialized prompt-cache transitions only.
+    // They return true when no recurrent component exists or when the resize succeeds.
+    LLAMA_API bool llama_memory_recurrent_expand(llama_memory_t mem, uint32_t new_n_seq_max);
+    LLAMA_API bool llama_memory_recurrent_shrink(llama_memory_t mem, uint32_t new_n_seq_max);
+
+    // Context-level variants also invalidate scheduler graph state that may retain
+    // pointers to recurrent tensors.
+    LLAMA_API bool llama_context_recurrent_expand(struct llama_context * ctx, uint32_t new_n_seq_max);
+    LLAMA_API bool llama_context_recurrent_shrink(struct llama_context * ctx, uint32_t new_n_seq_max);
+
     //
     // State / sessions
     //

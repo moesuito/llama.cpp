@@ -697,6 +697,163 @@ bool llama_memory_recurrent::get_can_shift() const {
     return true;
 }
 
+bool llama_memory_recurrent::expand(uint32_t new_mem_size) {
+    return new_mem_size <= size || resize(new_mem_size);
+}
+
+bool llama_memory_recurrent::shrink(uint32_t new_mem_size) {
+    return new_mem_size >= size || resize(new_mem_size);
+}
+
+bool llama_memory_recurrent::resize(uint32_t new_mem_size) {
+    if (new_mem_size == size) {
+        return true;
+    }
+
+    // This cache has one cell per server sequence. A resize beyond the original
+    // allocation cannot create valid sequence metadata, and zero cells cannot
+    // represent a recurrent state.
+    if (new_mem_size == 0 || new_mem_size > n_seq_max) {
+        LLAMA_LOG_ERROR("%s: invalid recurrent cache resize %u -> %u (max = %u)\n",
+                __func__, size, new_mem_size, n_seq_max);
+        return false;
+    }
+
+    const int32_t n_layer = hparams.n_layer();
+    const uint32_t old_size = size;
+    const uint32_t n_copy = std::min(old_size, new_mem_size);
+
+    struct buft_comparator {
+        bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
+            return strcmp(ggml_backend_buft_name(lhs), ggml_backend_buft_name(rhs)) < 0;
+        }
+    };
+
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr, buft_comparator> ctx_map;
+    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        auto it = ctx_map.find(buft);
+        if (it == ctx_map.end()) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ size_t(2u * n_layer * ggml_tensor_overhead()),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+
+            ggml_context * ctx = ggml_init(params);
+            if (!ctx) {
+                return nullptr;
+            }
+
+            ctx_map.emplace(buft, ctx);
+            return ctx;
+        }
+
+        return it->second.get();
+    };
+
+    // Build every replacement object before swapping a live pointer. A failed
+    // allocation must leave the serving context completely unchanged.
+    std::vector<ggml_tensor *> new_r_l(n_layer, nullptr);
+    std::vector<ggml_tensor *> new_s_l(n_layer, nullptr);
+
+    for (int32_t i = 0; i < n_layer; ++i) {
+        if (!r_l[i] && !s_l[i]) {
+            continue;
+        }
+
+        const auto * old_tensor = r_l[i] ? r_l[i] : s_l[i];
+        const auto buft = ggml_backend_buffer_get_type(old_tensor->buffer);
+        ggml_context * ctx = ctx_for_buft(buft);
+        if (!ctx) {
+            LLAMA_LOG_ERROR("%s: failed to create context for resized recurrent cache\n", __func__);
+            return false;
+        }
+
+        const uint32_t n_rows = new_mem_size * (1 + n_rs_seq);
+        if (r_l[i]) {
+            new_r_l[i] = ggml_new_tensor_2d(ctx, r_l[i]->type, hparams.n_embd_r(), n_rows);
+            ggml_format_name(new_r_l[i], "cache_r_l%d", i);
+        }
+        if (s_l[i]) {
+            new_s_l[i] = ggml_new_tensor_2d(ctx, s_l[i]->type, hparams.n_embd_s(), n_rows);
+            ggml_format_name(new_s_l[i], "cache_s_l%d", i);
+        }
+    }
+
+    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> new_ctxs_bufs;
+    for (auto & [buft, ctx] : ctx_map) {
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
+        if (!buf) {
+            LLAMA_LOG_ERROR("%s: failed to allocate resized recurrent buffer\n", __func__);
+            return false;
+        }
+
+        ggml_backend_buffer_clear(buf, 0);
+        new_ctxs_bufs.emplace_back(std::move(ctx), buf);
+    }
+
+    if (n_copy > 0) {
+        const uint32_t n_copy_rows = n_copy * (1 + n_rs_seq);
+        std::vector<uint8_t> tmp;
+
+        for (int32_t i = 0; i < n_layer; ++i) {
+            if (r_l[i] && new_r_l[i]) {
+                const size_t bytes = ggml_row_size(r_l[i]->type, hparams.n_embd_r()) * n_copy_rows;
+                tmp.resize(bytes);
+                ggml_backend_tensor_get(r_l[i], tmp.data(), 0, bytes);
+                ggml_backend_tensor_set(new_r_l[i], tmp.data(), 0, bytes);
+            }
+            if (s_l[i] && new_s_l[i]) {
+                const size_t bytes = ggml_row_size(s_l[i]->type, hparams.n_embd_s()) * n_copy_rows;
+                tmp.resize(bytes);
+                ggml_backend_tensor_get(s_l[i], tmp.data(), 0, bytes);
+                ggml_backend_tensor_set(new_s_l[i], tmp.data(), 0, bytes);
+            }
+        }
+    }
+
+    auto new_cells = cells;
+    new_cells.resize(new_mem_size);
+
+    uint32_t used_new = 0;
+    for (auto & cell : new_cells) {
+        cell.tail = -1;
+
+        for (auto it = cell.seq_id.begin(); it != cell.seq_id.end();) {
+            if (*it < 0 || (uint32_t) *it >= new_mem_size) {
+                LLAMA_LOG_WARN("%s: dropping seq_id %d after resize %u -> %u\n",
+                        __func__, *it, old_size, new_mem_size);
+                it = cell.seq_id.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        if (cell.seq_id.empty()) {
+            cell.pos  = -1;
+            cell.src  = -1;
+            cell.src0 = -1;
+            continue;
+        }
+
+        cell.src  = -1;
+        cell.src0 = -1;
+        ++used_new;
+    }
+
+    // Commit only after all allocations, copies, and metadata changes succeed.
+    r_l       = std::move(new_r_l);
+    s_l       = std::move(new_s_l);
+    ctxs_bufs = std::move(new_ctxs_bufs);
+    cells     = std::move(new_cells);
+    size      = new_mem_size;
+    used      = used_new;
+    head      = head < size ? head : 0;
+    n         = n < size ? n : 0;
+
+    return true;
+}
+
 size_t llama_memory_recurrent::total_size() const {
     size_t size = 0;
     for (const auto & [_, buf] : ctxs_bufs) {
