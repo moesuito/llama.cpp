@@ -637,6 +637,15 @@ static int vk_moe_query_config(int automatic, size_t budget_mib,
         return 0;
     }
 
+    // The automatic Vulkan path streams CPU-resident experts through WDDM.
+    // On discrete AMD GPUs this can be markedly slower than the established
+    // CPU/Vulkan hybrid path, even when the model/KV placement fits.  Keep it
+    // opt-in until the Vulkan cache has a backend-specific admission policy.
+    // Explicit --moe-cache auto/on/soft/N requests arrive as automatic >= 0.
+    if (automatic < 0) {
+        return 0;
+    }
+
     moe_cache_config config = moe_cache_read_config();
     if (automatic >= 0) {
         config.enabled = true;

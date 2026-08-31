@@ -36,6 +36,11 @@ function(ggml_get_system_arch)
             (NOT CMAKE_OSX_ARCHITECTURES AND NOT CMAKE_GENERATOR_PLATFORM_LWR AND
             CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|i686|AMD64|amd64)$"))
         set(GGML_SYSTEM_ARCH "x86" PARENT_SCOPE)
+    elseif (WIN32 AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+        # Ninja/MSVC native configurations can leave CMAKE_SYSTEM_PROCESSOR
+        # empty.  Treat an otherwise-unidentified 64-bit MSVC Windows target
+        # as x86 so the CPU backend and native SIMD detection are not skipped.
+        set(GGML_SYSTEM_ARCH "x86" PARENT_SCOPE)
     elseif (${CMAKE_SYSTEM_PROCESSOR} MATCHES "ppc|power")
         set(GGML_SYSTEM_ARCH "PowerPC" PARENT_SCOPE)
     elseif (${CMAKE_SYSTEM_PROCESSOR} MATCHES "loongarch64")

@@ -39,6 +39,21 @@
     },
 
     {
+        "name": "x64-windows-msvc-native", "hidden": true,
+        "cacheVariables": {
+            "GGML_NATIVE": "ON"
+        }
+    },
+    {
+        "name": "x64-windows-msvc-variants", "hidden": true,
+        "cacheVariables": {
+            "GGML_BACKEND_DL": "ON",
+            "GGML_CPU_ALL_VARIANTS": "ON",
+            "GGML_NATIVE": "OFF"
+        }
+    },
+
+    {
         "name": "arm64-windows-llvm", "hidden": true,
         "architecture": { "value": "arm64",    "strategy": "external" },
         "toolset":      { "value": "host=x64", "strategy": "external" },
@@ -90,6 +105,8 @@
     { "name": "x64-windows-sycl-release-f16", "inherits": [ "sycl-base", "release", "sycl_f16" ] },
 
     { "name": "x64-windows-vulkan-debug", "inherits": [ "base", "vulkan", "debug" ] },
-    { "name": "x64-windows-vulkan-release", "inherits": [ "base", "vulkan", "release" ] }
+    { "name": "x64-windows-vulkan-release", "inherits": [ "base", "vulkan", "release" ] },
+    { "name": "x64-windows-vulkan-msvc-native-release", "inherits": [ "base", "vulkan", "x64-windows-msvc-native", "release" ] },
+    { "name": "x64-windows-vulkan-msvc-variants-release", "inherits": [ "base", "vulkan", "x64-windows-msvc-variants", "release" ] }
   ]
 }
